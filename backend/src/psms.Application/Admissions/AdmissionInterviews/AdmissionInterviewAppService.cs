@@ -280,9 +280,15 @@ public class AdmissionInterviewAppService : ApplicationService, IAdmissionInterv
             throw new UserFriendlyException(AdmissionsExceptionCodes.InvalidStatusTransition,
                 "An interview can only be arranged while the application is being reviewed.");
 
-        // Check if interview already exists
+        /* An interview the family called off, or one nobody came to, is not an
+           interview this application already has. Counting it meant a no-show
+           could never be made good: the step could not be arranged again, so
+           it could never be held, so the application stayed in the office for
+           ever with Decide and Waitlist both out of reach. */
         var existingInterview = await _interviewRepository
-            .FirstOrDefaultAsync(i => i.ApplicationId == input.ApplicationId);
+            .FirstOrDefaultAsync(i => i.ApplicationId == input.ApplicationId
+                && i.Status != InterviewStatus.Cancelled
+                && i.Status != InterviewStatus.NoShow);
 
         if (existingInterview != null)
             throw new UserFriendlyException(AdmissionsExceptionCodes.InterviewAlreadyScheduled,

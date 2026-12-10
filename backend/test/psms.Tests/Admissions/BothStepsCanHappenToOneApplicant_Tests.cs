@@ -386,6 +386,41 @@ public class BothStepsCanHappenToOneApplicant_Tests : psmsTestBase
     }
 
     [Fact]
+    public async Task A_no_show_can_be_made_good_and_the_application_gets_out_of_the_office()
+    {
+        /* The answer to a no-show is UnderReview, and that is only an answer
+           if the office can act on it. The duplicate check used to count a
+           no-show as "an interview has already been scheduled", so the step
+           could not be arranged again, so it could never be held — and the
+           application stayed under review for ever, with Decide and Waitlist
+           both out of reach. */
+        var applicationId = Applicant(interviewAsked: true, assessmentAsked: false);
+
+        var missed = await BookInterviewAsync(applicationId);
+        await _interviews.MarkNoShowAsync(missed.Id);
+        StatusOf(applicationId).ShouldBe(ApplicationStatus.UnderReview);
+
+        var second = await BookInterviewAsync(applicationId);
+        await HoldTheInterviewAsync(second.Id);
+
+        StatusOf(applicationId).ShouldBe(ApplicationStatus.UnderConsideration);
+    }
+
+    [Fact]
+    public async Task And_so_can_one_the_family_called_off()
+    {
+        var applicationId = Applicant(interviewAsked: true, assessmentAsked: false);
+
+        var first = await BookInterviewAsync(applicationId);
+        await _interviews.CancelAsync(first.Id, "The family asked to move it.");
+
+        var second = await BookInterviewAsync(applicationId);
+        await HoldTheInterviewAsync(second.Id);
+
+        StatusOf(applicationId).ShouldBe(ApplicationStatus.UnderConsideration);
+    }
+
+    [Fact]
     public async Task An_outcome_can_still_be_recorded_after_the_principal_has_decided()
     {
         /* Scheduling is allowed while an application sits on the decision
