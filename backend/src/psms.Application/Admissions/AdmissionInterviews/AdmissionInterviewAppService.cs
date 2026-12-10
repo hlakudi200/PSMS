@@ -29,6 +29,13 @@ public class AdmissionInterviewAppService : ApplicationService, IAdmissionInterv
 {
     private readonly IRepository<AdmissionInterview, Guid> _interviewRepository;
     private readonly IRepository<Application, Guid> _applicationRepository;
+
+    /* Read only to answer "is the application still waiting on anything else?".
+       An applicant can owe both an interview and an assessment, and until this
+       was asked, finishing the interview declared the application ready for a
+       decision while its assessment was still in the diary. */
+    private readonly IRepository<AdmissionAssessment, Guid> _assessmentRepository;
+
     private readonly UserManager _userManager;
     private readonly RoleManager _roleManager;
 
@@ -38,14 +45,25 @@ public class AdmissionInterviewAppService : ApplicationService, IAdmissionInterv
     public AdmissionInterviewAppService(
         IRepository<AdmissionInterview, Guid> interviewRepository,
         IRepository<Application, Guid> applicationRepository,
+        IRepository<AdmissionAssessment, Guid> assessmentRepository,
         UserManager userManager,
         RoleManager roleManager)
     {
         _interviewRepository = interviewRepository;
         _applicationRepository = applicationRepository;
+        _assessmentRepository = assessmentRepository;
         _userManager = userManager;
         _roleManager = roleManager;
     }
+
+    /// <summary>
+    /// Whether this application still owes an assessment that has not been
+    /// marked. An assessment row is deleted when it is cancelled, so its
+    /// existence without a completion date means it is still coming.
+    /// </summary>
+    private Task<bool> AssessmentStillOutstandingAsync(Guid applicationId)
+        => _assessmentRepository.GetAll()
+            .AnyAsync(a => a.ApplicationId == applicationId && a.CompletedDate == null);
 
     /// <summary>
     /// The interviews this person is down to conduct.
@@ -238,9 +256,16 @@ public class AdmissionInterviewAppService : ApplicationService, IAdmissionInterv
     {
         var application = await _applicationRepository.GetAsync(input.ApplicationId);
 
-        if (application.Status != ApplicationStatus.UnderReview)
+        /* Not UnderReview alone. A Grade 5 placement owes an assessment as
+           well, and whichever was arranged first used to move the application
+           out of UnderReview and make the other one unreachable. Both are
+           arrangeable anywhere in the stretch where the school is still
+           working the application out. */
+        if (application.Status != ApplicationStatus.UnderReview
+            && application.Status != ApplicationStatus.AssessmentScheduled
+            && application.Status != ApplicationStatus.UnderConsideration)
             throw new UserFriendlyException(AdmissionsExceptionCodes.InvalidStatusTransition,
-                "Application must be under review to schedule an interview.");
+                "An interview can only be arranged while the application is being reviewed.");
 
         // Check if interview already exists
         var existingInterview = await _interviewRepository
@@ -330,11 +355,11 @@ public class AdmissionInterviewAppService : ApplicationService, IAdmissionInterv
         interview.Cancel();
         interview.Notes = reason;
 
-        // Revert application status back to UnderReview
+        // Back to the office — unless an assessment is still in the diary.
         var application = await _applicationRepository.GetAsync(interview.ApplicationId);
         if (application.Status == ApplicationStatus.InterviewScheduled)
         {
-            application.RevertToUnderReview();
+            application.InterviewFellAway(await AssessmentStillOutstandingAsync(interview.ApplicationId));
             await _applicationRepository.UpdateAsync(application);
         }
 
@@ -363,7 +388,7 @@ public class AdmissionInterviewAppService : ApplicationService, IAdmissionInterv
 
         // Update application status
         var application = await _applicationRepository.GetAsync(interview.ApplicationId);
-        application.CompleteInterview();
+        application.CompleteInterview(await AssessmentStillOutstandingAsync(interview.ApplicationId));
         await _applicationRepository.UpdateAsync(application);
 
         await CurrentUnitOfWork.SaveChangesAsync();
@@ -387,11 +412,12 @@ public class AdmissionInterviewAppService : ApplicationService, IAdmissionInterv
 
         await _interviewRepository.UpdateAsync(interview);
 
-        // Revert application status back to UnderReview so it can be rescheduled or decided
+        // Back where it can be rescheduled or decided — unless an assessment
+        // is still in the diary, which is what it then waits on.
         var application = await _applicationRepository.GetAsync(interview.ApplicationId);
         if (application.Status == ApplicationStatus.InterviewScheduled)
         {
-            application.RevertToUnderReview();
+            application.InterviewFellAway(await AssessmentStillOutstandingAsync(interview.ApplicationId));
             await _applicationRepository.UpdateAsync(application);
         }
 

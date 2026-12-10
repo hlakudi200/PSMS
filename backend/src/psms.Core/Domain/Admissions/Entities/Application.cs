@@ -327,26 +327,74 @@ namespace psms.Domain.Admissions.Entities
             Status = ApplicationStatus.UnderReview;
         }
 
+        /* An application can owe both an interview and an assessment — a
+           Grade 5 placement usually owes both — and Status has room for only
+           one of them. Whichever was arranged first took the slot and the
+           other became impossible: both Schedule calls refused anything but
+           UnderReview, both Complete calls went straight to UnderConsideration,
+           and nothing came back. APP-003-2026-00008 sat at the interview step
+           of the workflow with no way to reach it.
+
+           So the status follows what is actually outstanding. A step can be
+           arranged anywhere in the stretch where the school is still working
+           the application out, and finishing one while the other is still
+           booked leaves the application showing that other step rather than
+           claiming a decision is ready to be taken. */
+
+        /// <summary>
+        /// The stretch between the office picking the application up and a
+        /// decision being made, where an interview or an assessment can still
+        /// be arranged.
+        /// </summary>
+        private bool IsBeingWorkedOut =>
+            Status == ApplicationStatus.UnderReview
+            || Status == ApplicationStatus.InterviewScheduled
+            || Status == ApplicationStatus.AssessmentScheduled
+            || Status == ApplicationStatus.UnderConsideration;
+
+        /// <summary>True while either step is booked and not yet dealt with.</summary>
+        private bool IsWaitingOnAStep =>
+            Status == ApplicationStatus.InterviewScheduled
+            || Status == ApplicationStatus.AssessmentScheduled;
+
         /// <summary>
         /// Schedules interview (ADM-012)
         /// </summary>
         public void ScheduleInterview()
         {
-            if (Status != ApplicationStatus.UnderReview)
-                throw new InvalidOperationException("Application must be under review to schedule interview.");
+            if (!IsBeingWorkedOut)
+                throw new InvalidOperationException("An interview can only be arranged while the application is being reviewed.");
 
             Status = ApplicationStatus.InterviewScheduled;
         }
 
         /// <summary>
-        /// Marks interview as complete - moves to UnderConsideration
+        /// Marks interview as complete - moves to UnderConsideration, unless an
+        /// assessment is still booked, in which case that is what the
+        /// application is now waiting for.
         /// </summary>
-        public void CompleteInterview()
+        public void CompleteInterview(bool assessmentStillOutstanding = false)
         {
-            if (Status != ApplicationStatus.InterviewScheduled)
+            if (!IsWaitingOnAStep)
                 throw new InvalidOperationException("Application must have scheduled interview.");
 
-            Status = ApplicationStatus.UnderConsideration;
+            Status = assessmentStillOutstanding
+                ? ApplicationStatus.AssessmentScheduled
+                : ApplicationStatus.UnderConsideration;
+        }
+
+        /// <summary>
+        /// The interview is not going to happen — cancelled, or nobody came.
+        /// Back to the office, unless an assessment is still booked.
+        /// </summary>
+        public void InterviewFellAway(bool assessmentStillOutstanding = false)
+        {
+            if (!IsWaitingOnAStep)
+                throw new InvalidOperationException("Application is not waiting on an interview.");
+
+            Status = assessmentStillOutstanding
+                ? ApplicationStatus.AssessmentScheduled
+                : ApplicationStatus.UnderReview;
         }
 
         /// <summary>
@@ -354,21 +402,39 @@ namespace psms.Domain.Admissions.Entities
         /// </summary>
         public void ScheduleAssessment()
         {
-            if (Status != ApplicationStatus.UnderReview)
-                throw new InvalidOperationException("Application must be under review to schedule assessment.");
+            if (!IsBeingWorkedOut)
+                throw new InvalidOperationException("An assessment can only be arranged while the application is being reviewed.");
 
             Status = ApplicationStatus.AssessmentScheduled;
         }
 
         /// <summary>
-        /// Marks assessment as complete - moves to UnderConsideration
+        /// Marks assessment as complete - moves to UnderConsideration, unless an
+        /// interview is still booked, in which case that is what the
+        /// application is now waiting for.
         /// </summary>
-        public void CompleteAssessment()
+        public void CompleteAssessment(bool interviewStillOutstanding = false)
         {
-            if (Status != ApplicationStatus.AssessmentScheduled)
+            if (!IsWaitingOnAStep)
                 throw new InvalidOperationException("Application must have scheduled assessment.");
 
-            Status = ApplicationStatus.UnderConsideration;
+            Status = interviewStillOutstanding
+                ? ApplicationStatus.InterviewScheduled
+                : ApplicationStatus.UnderConsideration;
+        }
+
+        /// <summary>
+        /// The assessment is not going to happen — cancelled. Back to the
+        /// office, unless an interview is still booked.
+        /// </summary>
+        public void AssessmentFellAway(bool interviewStillOutstanding = false)
+        {
+            if (!IsWaitingOnAStep)
+                throw new InvalidOperationException("Application is not waiting on an assessment.");
+
+            Status = interviewStillOutstanding
+                ? ApplicationStatus.InterviewScheduled
+                : ApplicationStatus.UnderReview;
         }
 
         /// <summary>
