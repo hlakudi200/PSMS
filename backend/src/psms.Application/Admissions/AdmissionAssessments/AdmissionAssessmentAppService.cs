@@ -56,14 +56,24 @@ public class AdmissionAssessmentAppService : ApplicationService, IAdmissionAsses
     }
 
     /// <summary>
-    /// Whether this application still owes an interview that has not been sat.
-    /// A cancelled or no-show interview keeps its row, so the status is what
-    /// says whether it is still coming.
+    /// What this application's interview is doing. A cancelled or no-show
+    /// interview keeps its row, so the status is what says which — and a
+    /// no-show counts for nothing, because nobody was seen.
     /// </summary>
-    private Task<bool> InterviewStillOutstandingAsync(Guid applicationId)
-        => _interviewRepository.GetAll()
-            .AnyAsync(i => i.ApplicationId == applicationId
-                && (i.Status == InterviewStatus.Scheduled || i.Status == InterviewStatus.Rescheduled));
+    private async Task<OtherReviewStep> InterviewStateAsync(Guid applicationId)
+    {
+        var statuses = await _interviewRepository.GetAll()
+            .Where(i => i.ApplicationId == applicationId)
+            .Select(i => i.Status)
+            .ToListAsync();
+
+        if (statuses.Any(s => s == InterviewStatus.Scheduled || s == InterviewStatus.Rescheduled))
+            return OtherReviewStep.StillBooked;
+
+        return statuses.Any(s => s == InterviewStatus.Completed)
+            ? OtherReviewStep.AlreadyHeld
+            : OtherReviewStep.Nothing;
+    }
 
     /// <summary>
     /// The assessments this person is down to set and mark.
@@ -352,9 +362,17 @@ public class AdmissionAssessmentAppService : ApplicationService, IAdmissionAsses
         await _assessmentRepository.UpdateAsync(assessment);
 
         // Update application status
+        /* The mark is the assessor's to record whatever the application has
+           done since — a principal can decide while an assessment is still in
+           the diary, and the teacher who marked the paper should not meet a
+           failure that throws it away. Only an application still waiting on a
+           step is moved. */
         var application = await _applicationRepository.GetAsync(assessment.ApplicationId);
-        application.CompleteAssessment(await InterviewStillOutstandingAsync(assessment.ApplicationId));
-        await _applicationRepository.UpdateAsync(application);
+        if (application.IsWaitingOnAStep)
+        {
+            application.CompleteAssessment(await InterviewStateAsync(assessment.ApplicationId));
+            await _applicationRepository.UpdateAsync(application);
+        }
 
         await CurrentUnitOfWork.SaveChangesAsync();
 
@@ -370,11 +388,11 @@ public class AdmissionAssessmentAppService : ApplicationService, IAdmissionAsses
             throw new UserFriendlyException(AdmissionsExceptionCodes.CannotCancelAssessment,
                 "Cannot cancel a completed assessment.");
 
-        // Back to the office — unless an interview is still in the diary.
+        // Where that leaves the application depends on the interview.
         var application = await _applicationRepository.GetAsync(assessment.ApplicationId);
         if (application.Status == ApplicationStatus.AssessmentScheduled)
         {
-            application.AssessmentFellAway(await InterviewStillOutstandingAsync(assessment.ApplicationId));
+            application.AssessmentFellAway(await InterviewStateAsync(assessment.ApplicationId));
             await _applicationRepository.UpdateAsync(application);
         }
 

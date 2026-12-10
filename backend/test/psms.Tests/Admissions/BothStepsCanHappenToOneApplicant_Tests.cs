@@ -103,7 +103,7 @@ public class BothStepsCanHappenToOneApplicant_Tests : psmsTestBase
         application.ScheduleInterview();
         application.ScheduleAssessment();
 
-        application.CompleteAssessment(interviewStillOutstanding: true);
+        application.CompleteAssessment(OtherReviewStep.StillBooked);
         application.Status.ShouldBe(ApplicationStatus.InterviewScheduled);
 
         application.CompleteInterview();
@@ -118,7 +118,7 @@ public class BothStepsCanHappenToOneApplicant_Tests : psmsTestBase
         application.ScheduleInterview();
         application.ScheduleAssessment();
 
-        application.AssessmentFellAway(interviewStillOutstanding: true);
+        application.AssessmentFellAway(OtherReviewStep.StillBooked);
         application.Status.ShouldBe(ApplicationStatus.InterviewScheduled);
     }
 
@@ -132,6 +132,38 @@ public class BothStepsCanHappenToOneApplicant_Tests : psmsTestBase
 
         // Not UnderConsideration: nobody has been seen, so there is nothing to
         // decide on yet — the office still has to arrange something.
+        application.Status.ShouldBe(ApplicationStatus.UnderReview);
+    }
+
+    [Fact]
+    public void A_step_cancelled_after_the_other_was_held_does_not_undo_the_one_that_happened()
+    {
+        /* The first cut of this change got it wrong. Cancelling the assessment
+           after the interview had been held read the interview as "nothing
+           outstanding" and sent the application back to UnderReview — where
+           Decide and Waitlist are both hidden, and where the interview's own
+           record refuses to let it be arranged again to get back out. */
+        var application = UnderReview();
+
+        application.ScheduleInterview();
+        application.ScheduleAssessment();
+        application.CompleteInterview(OtherReviewStep.StillBooked);
+
+        application.AssessmentFellAway(OtherReviewStep.AlreadyHeld);
+
+        application.Status.ShouldBe(ApplicationStatus.UnderConsideration);
+    }
+
+    [Fact]
+    public void But_a_no_show_counts_for_nothing_and_the_office_takes_it_back()
+    {
+        // Nobody was seen, so nothing was learned and there is nothing to
+        // decide on — whatever the diary once said.
+        var application = UnderReview();
+
+        application.ScheduleAssessment();
+        application.AssessmentFellAway(OtherReviewStep.Nothing);
+
         application.Status.ShouldBe(ApplicationStatus.UnderReview);
     }
 
@@ -274,6 +306,59 @@ public class BothStepsCanHappenToOneApplicant_Tests : psmsTestBase
 
         // Both steps done: now, and only now, there is a decision to take.
         StatusOf(applicationId).ShouldBe(ApplicationStatus.UnderConsideration);
+    }
+
+    [Fact]
+    public async Task Cancelling_the_assessment_after_the_interview_leaves_a_decision_to_take()
+    {
+        var applicationId = Applicant();
+
+        var interview = await BookInterviewAsync(applicationId);
+        var assessment = await BookAssessmentAsync(applicationId);
+
+        await _interviews.CompleteAsync(interview.Id, new CompleteInterviewDto
+        {
+            Rating = 4,
+            Recommended = true,
+            Notes = "Settled, articulate, and keen on the science programme.",
+        });
+
+        await _assessments.CancelAsync(assessment.Id, "The placement paper is not needed after all.");
+
+        // Everything the school asked for has happened. Back to UnderReview
+        // would hide Decide and Waitlist with no way to get out of it.
+        StatusOf(applicationId).ShouldBe(ApplicationStatus.UnderConsideration);
+    }
+
+    [Fact]
+    public async Task An_outcome_can_still_be_recorded_after_the_principal_has_decided()
+    {
+        /* Scheduling is allowed while an application sits on the decision
+           step, so a principal can decide with an interview still in the
+           diary. The teacher who then sat through it was met with a bare
+           InvalidOperationException — a 500 that rolled their notes back. */
+        var applicationId = Applicant();
+
+        var interview = await BookInterviewAsync(applicationId);
+
+        UsingDbContext(context =>
+        {
+            var application = context.Applications.Single(a => a.Id == applicationId);
+            application.InterviewFellAway();
+            application.MoveToConsideration();
+            application.Approve(1, "Offered on the strength of the file.");
+        });
+
+        await _interviews.CompleteAsync(interview.Id, new CompleteInterviewDto
+        {
+            Rating = 5,
+            Recommended = true,
+            Notes = "Held after the offer went out; recorded for the file.",
+        });
+
+        // The outcome is on file and the decision is untouched.
+        StatusOf(applicationId).ShouldBe(ApplicationStatus.Approved);
+        (await _interviews.GetAsync(interview.Id)).Status.ShouldBe(InterviewStatus.Completed);
     }
 
     [Fact]

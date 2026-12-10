@@ -352,8 +352,15 @@ namespace psms.Domain.Admissions.Entities
             || Status == ApplicationStatus.AssessmentScheduled
             || Status == ApplicationStatus.UnderConsideration;
 
-        /// <summary>True while either step is booked and not yet dealt with.</summary>
-        private bool IsWaitingOnAStep =>
+        /// <summary>
+        /// True while either step is booked and not yet dealt with. Public
+        /// because the services that record an outcome have to ask before
+        /// moving the application: a principal can decide while an interview
+        /// is still in the diary, and the teacher who sat through it must
+        /// still be able to file their notes.
+        /// </summary>
+        [NotMapped]
+        public bool IsWaitingOnAStep =>
             Status == ApplicationStatus.InterviewScheduled
             || Status == ApplicationStatus.AssessmentScheduled;
 
@@ -369,32 +376,30 @@ namespace psms.Domain.Admissions.Entities
         }
 
         /// <summary>
-        /// Marks interview as complete - moves to UnderConsideration, unless an
-        /// assessment is still booked, in which case that is what the
-        /// application is now waiting for.
+        /// Marks interview as complete. Where the assessment is still in the
+        /// diary that is what the application now waits on; otherwise there is
+        /// a decision to take.
         /// </summary>
-        public void CompleteInterview(bool assessmentStillOutstanding = false)
+        public void CompleteInterview(OtherReviewStep assessment = OtherReviewStep.Nothing)
         {
             if (!IsWaitingOnAStep)
                 throw new InvalidOperationException("Application must have scheduled interview.");
 
-            Status = assessmentStillOutstanding
+            Status = assessment == OtherReviewStep.StillBooked
                 ? ApplicationStatus.AssessmentScheduled
                 : ApplicationStatus.UnderConsideration;
         }
 
         /// <summary>
         /// The interview is not going to happen — cancelled, or nobody came.
-        /// Back to the office, unless an assessment is still booked.
+        /// Where that leaves the application depends on the assessment.
         /// </summary>
-        public void InterviewFellAway(bool assessmentStillOutstanding = false)
+        public void InterviewFellAway(OtherReviewStep assessment = OtherReviewStep.Nothing)
         {
             if (!IsWaitingOnAStep)
                 throw new InvalidOperationException("Application is not waiting on an interview.");
 
-            Status = assessmentStillOutstanding
-                ? ApplicationStatus.AssessmentScheduled
-                : ApplicationStatus.UnderReview;
+            Status = StandingAfterAStepFallsAway(assessment, ApplicationStatus.AssessmentScheduled);
         }
 
         /// <summary>
@@ -409,33 +414,50 @@ namespace psms.Domain.Admissions.Entities
         }
 
         /// <summary>
-        /// Marks assessment as complete - moves to UnderConsideration, unless an
-        /// interview is still booked, in which case that is what the
-        /// application is now waiting for.
+        /// Marks assessment as complete. Where the interview is still in the
+        /// diary that is what the application now waits on; otherwise there is
+        /// a decision to take.
         /// </summary>
-        public void CompleteAssessment(bool interviewStillOutstanding = false)
+        public void CompleteAssessment(OtherReviewStep interview = OtherReviewStep.Nothing)
         {
             if (!IsWaitingOnAStep)
                 throw new InvalidOperationException("Application must have scheduled assessment.");
 
-            Status = interviewStillOutstanding
+            Status = interview == OtherReviewStep.StillBooked
                 ? ApplicationStatus.InterviewScheduled
                 : ApplicationStatus.UnderConsideration;
         }
 
         /// <summary>
-        /// The assessment is not going to happen — cancelled. Back to the
-        /// office, unless an interview is still booked.
+        /// The assessment is not going to happen — cancelled. Where that
+        /// leaves the application depends on the interview.
         /// </summary>
-        public void AssessmentFellAway(bool interviewStillOutstanding = false)
+        public void AssessmentFellAway(OtherReviewStep interview = OtherReviewStep.Nothing)
         {
             if (!IsWaitingOnAStep)
                 throw new InvalidOperationException("Application is not waiting on an assessment.");
 
-            Status = interviewStillOutstanding
-                ? ApplicationStatus.InterviewScheduled
-                : ApplicationStatus.UnderReview;
+            Status = StandingAfterAStepFallsAway(interview, ApplicationStatus.InterviewScheduled);
         }
+
+        /// <summary>
+        /// Where a step falling away leaves the application.
+        /// <para>
+        /// Back to the office only when nothing has been learned. A step that
+        /// was held and then had its partner cancelled has finished everything
+        /// the school asked for, and sending it back to UnderReview would hide
+        /// the decide and waitlist actions, which only ever appear on
+        /// UnderConsideration — with the held step's record already on file
+        /// refusing to let it be re-arranged.
+        /// </para>
+        /// </summary>
+        private static ApplicationStatus StandingAfterAStepFallsAway(
+            OtherReviewStep other, ApplicationStatus otherIsBooked) => other switch
+        {
+            OtherReviewStep.StillBooked => otherIsBooked,
+            OtherReviewStep.AlreadyHeld => ApplicationStatus.UnderConsideration,
+            _ => ApplicationStatus.UnderReview,
+        };
 
         /// <summary>
         /// Moves directly to UnderConsideration (when no interview/assessment required)

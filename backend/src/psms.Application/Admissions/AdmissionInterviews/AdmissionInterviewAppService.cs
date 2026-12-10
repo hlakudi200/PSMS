@@ -57,13 +57,21 @@ public class AdmissionInterviewAppService : ApplicationService, IAdmissionInterv
     }
 
     /// <summary>
-    /// Whether this application still owes an assessment that has not been
-    /// marked. An assessment row is deleted when it is cancelled, so its
-    /// existence without a completion date means it is still coming.
+    /// What this application's assessment is doing. A cancelled assessment is
+    /// deleted outright, so a row without a completion date is one still to
+    /// be sat, and a row with one has been marked.
     /// </summary>
-    private Task<bool> AssessmentStillOutstandingAsync(Guid applicationId)
-        => _assessmentRepository.GetAll()
-            .AnyAsync(a => a.ApplicationId == applicationId && a.CompletedDate == null);
+    private async Task<OtherReviewStep> AssessmentStateAsync(Guid applicationId)
+    {
+        var marked = await _assessmentRepository.GetAll()
+            .Where(a => a.ApplicationId == applicationId)
+            .Select(a => a.CompletedDate)
+            .ToListAsync();
+
+        if (marked.Any(d => d == null)) return OtherReviewStep.StillBooked;
+
+        return marked.Count > 0 ? OtherReviewStep.AlreadyHeld : OtherReviewStep.Nothing;
+    }
 
     /// <summary>
     /// The interviews this person is down to conduct.
@@ -355,11 +363,11 @@ public class AdmissionInterviewAppService : ApplicationService, IAdmissionInterv
         interview.Cancel();
         interview.Notes = reason;
 
-        // Back to the office — unless an assessment is still in the diary.
+        // Where that leaves the application depends on the assessment.
         var application = await _applicationRepository.GetAsync(interview.ApplicationId);
         if (application.Status == ApplicationStatus.InterviewScheduled)
         {
-            application.InterviewFellAway(await AssessmentStillOutstandingAsync(interview.ApplicationId));
+            application.InterviewFellAway(await AssessmentStateAsync(interview.ApplicationId));
             await _applicationRepository.UpdateAsync(application);
         }
 
@@ -386,10 +394,17 @@ public class AdmissionInterviewAppService : ApplicationService, IAdmissionInterv
 
         await _interviewRepository.UpdateAsync(interview);
 
-        // Update application status
+        /* The outcome is the interviewer's to record whatever the application
+           has done since — a principal can decide while an interview is still
+           in the diary, and the teacher who sat through it should not meet a
+           failure that throws their notes away. Only an application still
+           waiting on a step is moved. */
         var application = await _applicationRepository.GetAsync(interview.ApplicationId);
-        application.CompleteInterview(await AssessmentStillOutstandingAsync(interview.ApplicationId));
-        await _applicationRepository.UpdateAsync(application);
+        if (application.IsWaitingOnAStep)
+        {
+            application.CompleteInterview(await AssessmentStateAsync(interview.ApplicationId));
+            await _applicationRepository.UpdateAsync(application);
+        }
 
         await CurrentUnitOfWork.SaveChangesAsync();
 
@@ -417,7 +432,7 @@ public class AdmissionInterviewAppService : ApplicationService, IAdmissionInterv
         var application = await _applicationRepository.GetAsync(interview.ApplicationId);
         if (application.Status == ApplicationStatus.InterviewScheduled)
         {
-            application.InterviewFellAway(await AssessmentStillOutstandingAsync(interview.ApplicationId));
+            application.InterviewFellAway(await AssessmentStateAsync(interview.ApplicationId));
             await _applicationRepository.UpdateAsync(application);
         }
 
