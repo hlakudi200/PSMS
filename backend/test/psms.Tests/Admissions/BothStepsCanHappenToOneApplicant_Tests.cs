@@ -2,6 +2,7 @@ using psms.Admissions.AdmissionAssessments;
 using psms.Admissions.AdmissionAssessments.Dto;
 using psms.Admissions.AdmissionInterviews;
 using psms.Admissions.AdmissionInterviews.Dto;
+using psms.Admissions.Shared;
 using psms.Domain.Academic.Entities;
 using psms.Domain.Admissions.Entities;
 using psms.Domain.Shared.Enums;
@@ -25,11 +26,17 @@ namespace psms.Tests.Admissions;
 /// owed. APP-003-2026-00008 sat at the Interview step of the workflow with no
 /// way of reaching it.
 /// </para>
+/// <para>
+/// One sentence decides where an application stands now, and
+/// <see cref="ReviewStepsReader"/> is the only place that says it: the school
+/// still owes it a step, or it is ready to decide.
+/// </para>
 /// </summary>
 public class BothStepsCanHappenToOneApplicant_Tests : psmsTestBase
 {
     private readonly IAdmissionInterviewAppService _interviews;
     private readonly IAdmissionAssessmentAppService _assessments;
+    private readonly ReviewStepsReader _reader;
 
     private Guid _yearId;
     private Guid _gradeId;
@@ -38,10 +45,11 @@ public class BothStepsCanHappenToOneApplicant_Tests : psmsTestBase
     {
         _interviews = Resolve<IAdmissionInterviewAppService>();
         _assessments = Resolve<IAdmissionAssessmentAppService>();
+        _reader = Resolve<ReviewStepsReader>();
         LoginAsDefaultTenantAdmin();
     }
 
-    // ---------------------------------------------------------------- domain
+    // ═══ the entity ═══════════════════════════════════════════════════════
 
     /// <summary>An applicant the office has picked up and is working out.</summary>
     private static Application UnderReview()
@@ -56,13 +64,12 @@ public class BothStepsCanHappenToOneApplicant_Tests : psmsTestBase
     }
 
     [Fact]
-    public void An_assessment_can_still_be_set_after_the_interview_is_done()
+    public void An_assessment_can_still_be_set_once_the_interview_is_behind_them()
     {
         var application = UnderReview();
 
         application.ScheduleInterview();
-        application.CompleteInterview();
-        application.Status.ShouldBe(ApplicationStatus.UnderConsideration);
+        application.ReviewStepsMoved(ApplicationStatus.UnderConsideration);
 
         // This is the throw that stranded APP-003-2026-00008.
         application.ScheduleAssessment();
@@ -70,101 +77,14 @@ public class BothStepsCanHappenToOneApplicant_Tests : psmsTestBase
     }
 
     [Fact]
-    public void And_an_interview_after_the_assessment_is_marked()
+    public void And_an_interview_while_the_assessment_is_in_the_diary()
     {
         var application = UnderReview();
 
         application.ScheduleAssessment();
-        application.CompleteAssessment();
         application.ScheduleInterview();
 
         application.Status.ShouldBe(ApplicationStatus.InterviewScheduled);
-    }
-
-    [Fact]
-    public void Both_can_be_in_the_diary_at_once()
-    {
-        var application = UnderReview();
-
-        application.ScheduleInterview();
-        application.ScheduleAssessment();
-
-        application.Status.ShouldBe(ApplicationStatus.AssessmentScheduled);
-    }
-
-    [Fact]
-    public void Finishing_one_while_the_other_stands_is_not_a_decision_waiting_to_be_taken()
-    {
-        /* The point of the whole change. UnderConsideration is what the
-           principal's step reads as "ready", and an application with an
-           interview still in the diary is not ready. */
-        var application = UnderReview();
-
-        application.ScheduleInterview();
-        application.ScheduleAssessment();
-
-        application.CompleteAssessment(OtherReviewStep.StillBooked);
-        application.Status.ShouldBe(ApplicationStatus.InterviewScheduled);
-
-        application.CompleteInterview();
-        application.Status.ShouldBe(ApplicationStatus.UnderConsideration);
-    }
-
-    [Fact]
-    public void A_cancelled_assessment_leaves_the_interview_showing()
-    {
-        var application = UnderReview();
-
-        application.ScheduleInterview();
-        application.ScheduleAssessment();
-
-        application.AssessmentFellAway(OtherReviewStep.StillBooked);
-        application.Status.ShouldBe(ApplicationStatus.InterviewScheduled);
-    }
-
-    [Fact]
-    public void And_with_nothing_else_booked_it_goes_back_to_the_office()
-    {
-        var application = UnderReview();
-
-        application.ScheduleInterview();
-        application.InterviewFellAway();
-
-        // Not UnderConsideration: nobody has been seen, so there is nothing to
-        // decide on yet — the office still has to arrange something.
-        application.Status.ShouldBe(ApplicationStatus.UnderReview);
-    }
-
-    [Fact]
-    public void A_step_cancelled_after_the_other_was_held_does_not_undo_the_one_that_happened()
-    {
-        /* The first cut of this change got it wrong. Cancelling the assessment
-           after the interview had been held read the interview as "nothing
-           outstanding" and sent the application back to UnderReview — where
-           Decide and Waitlist are both hidden, and where the interview's own
-           record refuses to let it be arranged again to get back out. */
-        var application = UnderReview();
-
-        application.ScheduleInterview();
-        application.ScheduleAssessment();
-        application.CompleteInterview(OtherReviewStep.StillBooked);
-
-        application.AssessmentFellAway(OtherReviewStep.AlreadyHeld);
-
-        application.Status.ShouldBe(ApplicationStatus.UnderConsideration);
-    }
-
-    [Fact]
-    public void But_a_no_show_counts_for_nothing_and_the_office_takes_it_back()
-    {
-        // Nobody was seen, so nothing was learned and there is nothing to
-        // decide on — whatever the diary once said.
-        var application = UnderReview();
-
-        application.ScheduleAssessment();
-        application.AssessmentFellAway(OtherReviewStep.Nothing);
-
-        application.Status.ShouldBe(ApplicationStatus.UnderReview);
     }
 
     [Fact]
@@ -176,6 +96,8 @@ public class BothStepsCanHappenToOneApplicant_Tests : psmsTestBase
 
         Should.Throw<InvalidOperationException>(() => application.ScheduleInterview());
         Should.Throw<InvalidOperationException>(() => application.ScheduleAssessment());
+        Should.Throw<InvalidOperationException>(
+            () => application.ReviewStepsMoved(ApplicationStatus.UnderReview));
     }
 
     [Fact]
@@ -186,14 +108,32 @@ public class BothStepsCanHappenToOneApplicant_Tests : psmsTestBase
             new DateTime(2015, 4, 1), Gender.Male,
             Guid.NewGuid(), Guid.NewGuid(), "parent@example.test");
 
-        // Still a draft: no fee, no submission, nothing to interview about.
+        // Still a draft: nothing to interview about.
         Should.Throw<InvalidOperationException>(() => application.ScheduleAssessment());
     }
 
-    // --------------------------------------------------------------- service
+    [Fact]
+    public void A_step_cannot_leave_an_application_somewhere_a_step_cannot_leave_it()
+    {
+        // The standing comes from a reader; the entity still refuses to be
+        // told something that is not a standing at all.
+        var application = UnderReview();
+        application.ScheduleInterview();
 
-    /// <summary>An applicant on the books, under review, in a real grade.</summary>
-    private Guid Applicant()
+        Should.Throw<InvalidOperationException>(
+            () => application.ReviewStepsMoved(ApplicationStatus.Approved));
+        Should.Throw<InvalidOperationException>(
+            () => application.ReviewStepsMoved(ApplicationStatus.Draft));
+    }
+
+    // ═══ the reader ═══════════════════════════════════════════════════════
+
+    /// <summary>
+    /// An applicant on the books, with the school's own answer on whether this
+    /// grade is interviewed and assessed. Passing neither means the school has
+    /// set nothing at all.
+    /// </summary>
+    private Guid Applicant(bool? interviewAsked = null, bool? assessmentAsked = null)
     {
         _yearId = Guid.NewGuid();
         _gradeId = Guid.NewGuid();
@@ -211,11 +151,118 @@ public class BothStepsCanHappenToOneApplicant_Tests : psmsTestBase
                 new DateTime(2027, 1, 1), new DateTime(2027, 12, 31)));
             context.Grades.Add(new Grade(_gradeId, 1, SouthAfricanGradeLevel.Grade5, "Grade 5",
                 SouthAfricanSchoolPhase.Intermediate));
+
+            if (interviewAsked.HasValue || assessmentAsked.HasValue)
+                context.AdmissionSettings.Add(
+                    new AdmissionSettings(Guid.NewGuid(), 1, _yearId, 0m)
+                    {
+                        GradeId = _gradeId,
+                        IsInterviewRequired = interviewAsked ?? false,
+                        IsAssessmentRequired = assessmentAsked ?? false,
+                    });
+
             context.Applications.Add(application);
         });
 
         return application.Id;
     }
+
+    private void Interview(Guid applicationId, InterviewStatus status)
+        => UsingDbContext(context => context.AdmissionInterviews.Add(
+            new AdmissionInterview(Guid.NewGuid(), applicationId,
+                DateTime.UtcNow.AddDays(7), new TimeSpan(9, 0, 0), 1, "A Teacher")
+            {
+                TenantId = 1,
+                Status = status,
+                CompletedDate = status == InterviewStatus.Scheduled
+                    || status == InterviewStatus.Rescheduled
+                        ? (DateTime?)null
+                        : DateTime.UtcNow,
+            }));
+
+    private void Assessment(Guid applicationId, bool marked)
+        => UsingDbContext(context => context.AdmissionAssessments.Add(
+            new AdmissionAssessment(Guid.NewGuid(), applicationId,
+                AdmissionAssessmentType.Placement, DateTime.UtcNow.AddDays(7),
+                _gradeId, 1)
+            {
+                TenantId = 1,
+                CompletedDate = marked ? DateTime.UtcNow : (DateTime?)null,
+            }));
+
+    private async Task<ApplicationStatus> StandingAsync(Guid applicationId)
+    {
+        using var uow = Resolve<Abp.Domain.Uow.IUnitOfWorkManager>().Begin();
+        var standing = await _reader.StandingAsync(applicationId);
+        await uow.CompleteAsync();
+        return standing;
+    }
+
+    [Fact]
+    public async Task A_step_in_the_diary_is_what_the_application_waits_on()
+    {
+        var applicationId = Applicant(interviewAsked: true, assessmentAsked: true);
+        Interview(applicationId, InterviewStatus.Completed);
+        Assessment(applicationId, marked: false);
+
+        (await StandingAsync(applicationId)).ShouldBe(ApplicationStatus.AssessmentScheduled);
+    }
+
+    [Fact]
+    public async Task A_step_the_school_asks_for_and_has_not_had_sends_it_back_to_the_office()
+    {
+        var applicationId = Applicant(interviewAsked: true, assessmentAsked: true);
+        Interview(applicationId, InterviewStatus.Completed);
+
+        // The assessment was never arranged, and this grade sits one.
+        (await StandingAsync(applicationId)).ShouldBe(ApplicationStatus.UnderReview);
+    }
+
+    [Fact]
+    public async Task Everything_the_school_asked_for_having_happened_is_a_decision_to_take()
+    {
+        var applicationId = Applicant(interviewAsked: true, assessmentAsked: true);
+        Interview(applicationId, InterviewStatus.Completed);
+        Assessment(applicationId, marked: true);
+
+        (await StandingAsync(applicationId)).ShouldBe(ApplicationStatus.UnderConsideration);
+    }
+
+    [Fact]
+    public async Task A_step_the_school_never_asked_for_falling_away_takes_nothing_with_it()
+    {
+        /* The first cut of this change got this wrong. An application already
+           waiting for a decision had a clarifying interview booked; the family
+           called it off; and it landed on UnderReview — below where it
+           started, with Decide and Waitlist both hidden and the cancelled
+           interview's own record refusing to let another be arranged. */
+        var applicationId = Applicant(interviewAsked: false, assessmentAsked: false);
+        Interview(applicationId, InterviewStatus.Cancelled);
+
+        (await StandingAsync(applicationId)).ShouldBe(ApplicationStatus.UnderConsideration);
+    }
+
+    [Fact]
+    public async Task A_no_show_counts_for_nothing_because_nobody_was_seen()
+    {
+        var applicationId = Applicant(interviewAsked: true, assessmentAsked: false);
+        Interview(applicationId, InterviewStatus.NoShow);
+
+        (await StandingAsync(applicationId)).ShouldBe(ApplicationStatus.UnderReview);
+    }
+
+    [Fact]
+    public async Task And_silence_in_the_settings_means_the_step_applies()
+    {
+        /* The same reading the workflow's skip rules take. A school that has
+           configured nothing gets a stage somebody has to look at, not a
+           stage quietly dropped from its own admissions process. */
+        var applicationId = Applicant();
+
+        (await StandingAsync(applicationId)).ShouldBe(ApplicationStatus.UnderReview);
+    }
+
+    // ═══ end to end, through the services ═════════════════════════════════
 
     /// <summary>
     /// The signed-in administrator, who holds every permission and so can be
@@ -244,6 +291,23 @@ public class BothStepsCanHappenToOneApplicant_Tests : psmsTestBase
             MaxScore = 100,
         });
 
+    private Task MarkThePaperAsync(Guid assessmentId)
+        => _assessments.RecordResultsAsync(assessmentId, new RecordAssessmentResultsDto
+        {
+            TotalScore = 72,
+            MaxScore = 100,
+            PassPercentage = 50,
+            Feedback = "Placed comfortably for the grade applied for.",
+        });
+
+    private Task HoldTheInterviewAsync(Guid interviewId)
+        => _interviews.CompleteAsync(interviewId, new CompleteInterviewDto
+        {
+            Rating = 4,
+            Recommended = true,
+            Notes = "Settled, articulate, and keen on the science programme.",
+        });
+
     private ApplicationStatus StatusOf(Guid applicationId)
         => UsingDbContext(context => context.Applications
             .Single(a => a.Id == applicationId).Status);
@@ -251,7 +315,7 @@ public class BothStepsCanHappenToOneApplicant_Tests : psmsTestBase
     [Fact]
     public async Task An_assessment_can_be_set_for_an_applicant_already_booked_for_an_interview()
     {
-        var applicationId = Applicant();
+        var applicationId = Applicant(interviewAsked: true, assessmentAsked: true);
 
         await BookInterviewAsync(applicationId);
 
@@ -265,18 +329,12 @@ public class BothStepsCanHappenToOneApplicant_Tests : psmsTestBase
     [Fact]
     public async Task Marking_the_paper_does_not_declare_it_ready_while_the_interview_stands()
     {
-        var applicationId = Applicant();
+        var applicationId = Applicant(interviewAsked: true, assessmentAsked: true);
 
         await BookInterviewAsync(applicationId);
         var assessment = await BookAssessmentAsync(applicationId);
 
-        await _assessments.RecordResultsAsync(assessment.Id, new RecordAssessmentResultsDto
-        {
-            TotalScore = 72,
-            MaxScore = 100,
-            PassPercentage = 50,
-            Feedback = "Placed comfortably for the grade applied for.",
-        });
+        await MarkThePaperAsync(assessment.Id);
 
         StatusOf(applicationId).ShouldBe(ApplicationStatus.InterviewScheduled);
     }
@@ -284,49 +342,46 @@ public class BothStepsCanHappenToOneApplicant_Tests : psmsTestBase
     [Fact]
     public async Task And_the_interview_closes_it_out()
     {
-        var applicationId = Applicant();
+        var applicationId = Applicant(interviewAsked: true, assessmentAsked: true);
 
         var interview = await BookInterviewAsync(applicationId);
         var assessment = await BookAssessmentAsync(applicationId);
 
-        await _assessments.RecordResultsAsync(assessment.Id, new RecordAssessmentResultsDto
-        {
-            TotalScore = 72,
-            MaxScore = 100,
-            PassPercentage = 50,
-            Feedback = "Placed comfortably for the grade applied for.",
-        });
-
-        await _interviews.CompleteAsync(interview.Id, new CompleteInterviewDto
-        {
-            Rating = 4,
-            Recommended = true,
-            Notes = "Settled, articulate, and keen on the science programme.",
-        });
+        await MarkThePaperAsync(assessment.Id);
+        await HoldTheInterviewAsync(interview.Id);
 
         // Both steps done: now, and only now, there is a decision to take.
         StatusOf(applicationId).ShouldBe(ApplicationStatus.UnderConsideration);
     }
 
     [Fact]
-    public async Task Cancelling_the_assessment_after_the_interview_leaves_a_decision_to_take()
+    public async Task A_cancelled_interview_leaves_the_assessment_in_the_diary()
     {
-        var applicationId = Applicant();
+        var applicationId = Applicant(interviewAsked: true, assessmentAsked: true);
+
+        // Assessment first, so the interview is what the application shows.
+        await BookAssessmentAsync(applicationId);
+        var interview = await BookInterviewAsync(applicationId);
+        StatusOf(applicationId).ShouldBe(ApplicationStatus.InterviewScheduled);
+
+        await _interviews.CancelAsync(interview.Id, "The family asked to move it.");
+
+        StatusOf(applicationId).ShouldBe(ApplicationStatus.AssessmentScheduled);
+    }
+
+    [Fact]
+    public async Task Cancelling_an_assessment_the_school_does_not_ask_for_leaves_the_decision_alone()
+    {
+        var applicationId = Applicant(interviewAsked: true, assessmentAsked: false);
 
         var interview = await BookInterviewAsync(applicationId);
         var assessment = await BookAssessmentAsync(applicationId);
 
-        await _interviews.CompleteAsync(interview.Id, new CompleteInterviewDto
-        {
-            Rating = 4,
-            Recommended = true,
-            Notes = "Settled, articulate, and keen on the science programme.",
-        });
-
+        await HoldTheInterviewAsync(interview.Id);
         await _assessments.CancelAsync(assessment.Id, "The placement paper is not needed after all.");
 
-        // Everything the school asked for has happened. Back to UnderReview
-        // would hide Decide and Waitlist with no way to get out of it.
+        // The interview was the whole of what this grade asks for, and it
+        // happened. Back to UnderReview would hide Decide and Waitlist.
         StatusOf(applicationId).ShouldBe(ApplicationStatus.UnderConsideration);
     }
 
@@ -337,24 +392,18 @@ public class BothStepsCanHappenToOneApplicant_Tests : psmsTestBase
            step, so a principal can decide with an interview still in the
            diary. The teacher who then sat through it was met with a bare
            InvalidOperationException — a 500 that rolled their notes back. */
-        var applicationId = Applicant();
+        var applicationId = Applicant(interviewAsked: true, assessmentAsked: false);
 
         var interview = await BookInterviewAsync(applicationId);
 
         UsingDbContext(context =>
         {
             var application = context.Applications.Single(a => a.Id == applicationId);
-            application.InterviewFellAway();
-            application.MoveToConsideration();
+            application.ReviewStepsMoved(ApplicationStatus.UnderConsideration);
             application.Approve(1, "Offered on the strength of the file.");
         });
 
-        await _interviews.CompleteAsync(interview.Id, new CompleteInterviewDto
-        {
-            Rating = 5,
-            Recommended = true,
-            Notes = "Held after the offer went out; recorded for the file.",
-        });
+        await HoldTheInterviewAsync(interview.Id);
 
         // The outcome is on file and the decision is untouched.
         StatusOf(applicationId).ShouldBe(ApplicationStatus.Approved);
@@ -362,19 +411,20 @@ public class BothStepsCanHappenToOneApplicant_Tests : psmsTestBase
     }
 
     [Fact]
-    public async Task A_cancelled_interview_leaves_the_assessment_in_the_diary()
+    public async Task A_second_booking_is_told_it_is_a_duplicate_and_not_something_else()
     {
-        var applicationId = Applicant();
+        /* The widened window has to include the step's own scheduled status,
+           or the commonest mistake — booking twice — fails the status check
+           first and is told the application is not being reviewed, which is
+           both confusing and untrue. */
+        var applicationId = Applicant(interviewAsked: true, assessmentAsked: true);
 
-        // Assessment first, so the interview is what the application shows.
-        await BookAssessmentAsync(applicationId);
-        var interview = await BookInterviewAsync(applicationId);
-        StatusOf(applicationId).ShouldBe(ApplicationStatus.InterviewScheduled);
+        await BookInterviewAsync(applicationId);
 
-        await _interviews.CancelAsync(interview.Id, "The family asked to move it.");
+        var complaint = await Should.ThrowAsync<Abp.UI.UserFriendlyException>(
+            () => BookInterviewAsync(applicationId));
 
-        // It used to drop to UnderReview and lose sight of the paper the child
-        // is still booked to sit.
-        StatusOf(applicationId).ShouldBe(ApplicationStatus.AssessmentScheduled);
+        // The house pattern: the code is the Message, the sentence is Details.
+        complaint.Message.ShouldBe(AdmissionsExceptionCodes.InterviewAlreadyScheduled);
     }
 }

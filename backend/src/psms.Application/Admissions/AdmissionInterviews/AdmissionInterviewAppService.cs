@@ -30,11 +30,10 @@ public class AdmissionInterviewAppService : ApplicationService, IAdmissionInterv
     private readonly IRepository<AdmissionInterview, Guid> _interviewRepository;
     private readonly IRepository<Application, Guid> _applicationRepository;
 
-    /* Read only to answer "is the application still waiting on anything else?".
-       An applicant can owe both an interview and an assessment, and until this
-       was asked, finishing the interview declared the application ready for a
-       decision while its assessment was still in the diary. */
-    private readonly IRepository<AdmissionAssessment, Guid> _assessmentRepository;
+    /* An applicant can owe an assessment as well, and until this was asked,
+       finishing the interview declared the application ready for a decision
+       while its assessment was still in the diary. */
+    private readonly ReviewStepsReader _reviewSteps;
 
     private readonly UserManager _userManager;
     private readonly RoleManager _roleManager;
@@ -45,32 +44,38 @@ public class AdmissionInterviewAppService : ApplicationService, IAdmissionInterv
     public AdmissionInterviewAppService(
         IRepository<AdmissionInterview, Guid> interviewRepository,
         IRepository<Application, Guid> applicationRepository,
-        IRepository<AdmissionAssessment, Guid> assessmentRepository,
+        ReviewStepsReader reviewSteps,
         UserManager userManager,
         RoleManager roleManager)
     {
         _interviewRepository = interviewRepository;
         _applicationRepository = applicationRepository;
-        _assessmentRepository = assessmentRepository;
+        _reviewSteps = reviewSteps;
         _userManager = userManager;
         _roleManager = roleManager;
     }
 
     /// <summary>
-    /// What this application's assessment is doing. A cancelled assessment is
-    /// deleted outright, so a row without a completion date is one still to
-    /// be sat, and a row with one has been marked.
+    /// Moves the application to wherever this interview's turn has left it.
+    /// <para>
+    /// An application that has already been decided is left alone: a principal
+    /// can decide while an interview is still in the diary, and the outcome is
+    /// still the interviewer's to record — the teacher who sat through it
+    /// should not meet a failure that throws their notes away.
+    /// </para>
     /// </summary>
-    private async Task<OtherReviewStep> AssessmentStateAsync(Guid applicationId)
+    private async Task RestandApplicationAsync(Guid applicationId)
     {
-        var marked = await _assessmentRepository.GetAll()
-            .Where(a => a.ApplicationId == applicationId)
-            .Select(a => a.CompletedDate)
-            .ToListAsync();
+        /* The diary is read back from the database, so whatever the caller has
+           just done to it has to be in there first — an unsaved cancellation
+           still reads as a booking. */
+        await CurrentUnitOfWork.SaveChangesAsync();
 
-        if (marked.Any(d => d == null)) return OtherReviewStep.StillBooked;
+        var application = await _applicationRepository.GetAsync(applicationId);
+        if (!application.IsBeingWorkedOut) return;
 
-        return marked.Count > 0 ? OtherReviewStep.AlreadyHeld : OtherReviewStep.Nothing;
+        application.ReviewStepsMoved(await _reviewSteps.StandingAsync(applicationId));
+        await _applicationRepository.UpdateAsync(application);
     }
 
     /// <summary>
@@ -268,10 +273,10 @@ public class AdmissionInterviewAppService : ApplicationService, IAdmissionInterv
            well, and whichever was arranged first used to move the application
            out of UnderReview and make the other one unreachable. Both are
            arrangeable anywhere in the stretch where the school is still
-           working the application out. */
-        if (application.Status != ApplicationStatus.UnderReview
-            && application.Status != ApplicationStatus.AssessmentScheduled
-            && application.Status != ApplicationStatus.UnderConsideration)
+           working the application out — InterviewScheduled included, so that a
+           second attempt at the same booking falls to the duplicate check just
+           below and is told what is actually wrong with it. */
+        if (!application.IsBeingWorkedOut)
             throw new UserFriendlyException(AdmissionsExceptionCodes.InvalidStatusTransition,
                 "An interview can only be arranged while the application is being reviewed.");
 
@@ -363,15 +368,11 @@ public class AdmissionInterviewAppService : ApplicationService, IAdmissionInterv
         interview.Cancel();
         interview.Notes = reason;
 
-        // Where that leaves the application depends on the assessment.
-        var application = await _applicationRepository.GetAsync(interview.ApplicationId);
-        if (application.Status == ApplicationStatus.InterviewScheduled)
-        {
-            application.InterviewFellAway(await AssessmentStateAsync(interview.ApplicationId));
-            await _applicationRepository.UpdateAsync(application);
-        }
-
         await _interviewRepository.UpdateAsync(interview);
+
+        // Where that leaves the application depends on the assessment, and on
+        // whether the school asked for an interview at all.
+        await RestandApplicationAsync(interview.ApplicationId);
         await CurrentUnitOfWork.SaveChangesAsync();
     }
 
@@ -394,17 +395,7 @@ public class AdmissionInterviewAppService : ApplicationService, IAdmissionInterv
 
         await _interviewRepository.UpdateAsync(interview);
 
-        /* The outcome is the interviewer's to record whatever the application
-           has done since — a principal can decide while an interview is still
-           in the diary, and the teacher who sat through it should not meet a
-           failure that throws their notes away. Only an application still
-           waiting on a step is moved. */
-        var application = await _applicationRepository.GetAsync(interview.ApplicationId);
-        if (application.IsWaitingOnAStep)
-        {
-            application.CompleteInterview(await AssessmentStateAsync(interview.ApplicationId));
-            await _applicationRepository.UpdateAsync(application);
-        }
+        await RestandApplicationAsync(interview.ApplicationId);
 
         await CurrentUnitOfWork.SaveChangesAsync();
 
@@ -427,14 +418,8 @@ public class AdmissionInterviewAppService : ApplicationService, IAdmissionInterv
 
         await _interviewRepository.UpdateAsync(interview);
 
-        // Back where it can be rescheduled or decided — unless an assessment
-        // is still in the diary, which is what it then waits on.
-        var application = await _applicationRepository.GetAsync(interview.ApplicationId);
-        if (application.Status == ApplicationStatus.InterviewScheduled)
-        {
-            application.InterviewFellAway(await AssessmentStateAsync(interview.ApplicationId));
-            await _applicationRepository.UpdateAsync(application);
-        }
+        // Back where it can be rescheduled or decided.
+        await RestandApplicationAsync(interview.ApplicationId);
 
         await CurrentUnitOfWork.SaveChangesAsync();
 
